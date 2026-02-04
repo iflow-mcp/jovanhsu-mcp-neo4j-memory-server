@@ -16,6 +16,9 @@ export class Neo4jKnowledgeGraphManager {
   private user: string;
   private password: string;
   private database: string;
+  private mockMode: boolean = false;
+  private mockEntities: Entity[] = [];
+  private mockRelations: Relation[] = [];
 
   /**
    * 构造函数
@@ -23,10 +26,10 @@ export class Neo4jKnowledgeGraphManager {
    * @param logger 可选的日志记录器
    */
   constructor(
-    configResolver: () => { 
-      uri: string; 
-      user: string; 
-      password: string; 
+    configResolver: () => {
+      uri: string;
+      user: string;
+      password: string;
       database: string;
     },
     logger?: Logger
@@ -37,6 +40,9 @@ export class Neo4jKnowledgeGraphManager {
     this.password = config.password;
     this.database = config.database;
     this.logger = logger || new ConsoleLogger();
+
+    // 检查是否启用模拟模式（用于本地测试）
+    this.mockMode = process.env.NEO4J_MOCK_MODE === 'true';
 
     this.fuse = new Fuse([], {
       keys: ['name', 'entityType', 'observations'],
@@ -61,6 +67,15 @@ export class Neo4jKnowledgeGraphManager {
    */
   public async initialize(): Promise<void> {
     if (this.initialized) return;
+
+    if (this.mockMode) {
+      // Mock模式：使用内存存储
+      this.mockEntities = [];
+      this.mockRelations = [];
+      this.fuse.setCollection([]);
+      this.initialized = true;
+      return;
+    }
 
     try {
       if (!this.driver) {
@@ -94,7 +109,7 @@ export class Neo4jKnowledgeGraphManager {
         // 加载所有实体到Fuse.js
         const entities = await this.getAllEntities();
         this.fuse.setCollection(entities);
-        
+
         this.initialized = true;
       } finally {
         await session.close();
@@ -110,6 +125,10 @@ export class Neo4jKnowledgeGraphManager {
    * @returns 所有实体数组
    */
   private async getAllEntities(): Promise<Entity[]> {
+    if (this.mockMode) {
+      return [...this.mockEntities];
+    }
+
     const session = await this.getSession();
     try {
       const result = await session.run(`
@@ -142,6 +161,20 @@ export class Neo4jKnowledgeGraphManager {
    */
   public async createEntities(entities: Entity[]): Promise<Entity[]> {
     if (entities.length === 0) return [];
+
+    if (this.mockMode) {
+      const createdEntities: Entity[] = [];
+      const existingNames = new Set(this.mockEntities.map(e => e.name));
+      const newEntities = entities.filter(entity => !existingNames.has(entity.name));
+
+      for (const entity of newEntities) {
+        this.mockEntities.push({ ...entity });
+        createdEntities.push(entity);
+      }
+
+      this.fuse.setCollection([...this.mockEntities]);
+      return createdEntities;
+    }
 
     const session = await this.getSession();
     try {
@@ -183,11 +216,11 @@ export class Neo4jKnowledgeGraphManager {
         }
 
         await tx.commit();
-        
+
         // 更新Fuse.js集合
         const allEntities = await this.getAllEntities();
         this.fuse.setCollection(allEntities);
-        
+
         return createdEntities;
       } catch (error) {
         await tx.rollback();
@@ -206,6 +239,29 @@ export class Neo4jKnowledgeGraphManager {
    */
   public async createRelations(relations: Relation[]): Promise<Relation[]> {
     if (relations.length === 0) return [];
+
+    if (this.mockMode) {
+      const entityNames = new Set(this.mockEntities.map(e => e.name));
+      const validRelations = relations.filter(
+        relation => entityNames.has(relation.from) && entityNames.has(relation.to)
+      );
+
+      const existingRelations = this.mockRelations;
+      const newRelations = validRelations.filter(
+        newRel => !existingRelations.some(
+          existingRel =>
+            existingRel.from === newRel.from &&
+            existingRel.to === newRel.to &&
+            existingRel.relationType === newRel.relationType
+        )
+      );
+
+      for (const relation of newRelations) {
+        this.mockRelations.push({ ...relation });
+      }
+
+      return newRelations;
+    }
 
     const session = await this.getSession();
     try {
@@ -229,7 +285,7 @@ export class Neo4jKnowledgeGraphManager {
           MATCH (from:Entity)-[r]->(to:Entity)
           RETURN from.name AS fromName, to.name AS toName, type(r) AS relationType
         `);
-        
+
         const existingRelations = existingRelationsResult.records.map(record => {
           return {
             from: record.get('fromName'),
@@ -241,9 +297,9 @@ export class Neo4jKnowledgeGraphManager {
         // 过滤出新关系
         const newRelations = validRelations.filter(
           newRel => !existingRelations.some(
-            existingRel => 
-              existingRel.from === newRel.from && 
-              existingRel.to === newRel.to && 
+            existingRel =>
+              existingRel.from === newRel.from &&
+              existingRel.to === newRel.to &&
               existingRel.relationType === newRel.relationType
           )
         );
@@ -283,6 +339,31 @@ export class Neo4jKnowledgeGraphManager {
    */
   public async addObservations(observations: Observation[]): Promise<Observation[]> {
     if (observations.length === 0) return [];
+
+    if (this.mockMode) {
+      const addedObservations: Observation[] = [];
+
+      for (const observation of observations) {
+        const entity = this.mockEntities.find(e => e.name === observation.entityName);
+        if (entity) {
+          const existingObservations = new Set(entity.observations);
+          const newContents = observation.contents.filter(
+            content => !existingObservations.has(content)
+          );
+
+          if (newContents.length > 0) {
+            entity.observations.push(...newContents);
+            addedObservations.push({
+              entityName: observation.entityName,
+              contents: newContents
+            });
+          }
+        }
+      }
+
+      this.fuse.setCollection([...this.mockEntities]);
+      return addedObservations;
+    }
 
     const session = await this.getSession();
     try {
@@ -340,11 +421,11 @@ export class Neo4jKnowledgeGraphManager {
         }
 
         await tx.commit();
-        
+
         // 更新Fuse.js集合
         const allEntities = await this.getAllEntities();
         this.fuse.setCollection(allEntities);
-        
+
         return addedObservations;
       } catch (error) {
         await tx.rollback();
@@ -363,6 +444,17 @@ export class Neo4jKnowledgeGraphManager {
   public async deleteEntities(entityNames: string[]): Promise<void> {
     if (entityNames.length === 0) return;
 
+    if (this.mockMode) {
+      this.mockEntities = this.mockEntities.filter(
+        entity => !entityNames.includes(entity.name)
+      );
+      this.mockRelations = this.mockRelations.filter(
+        relation => !entityNames.includes(relation.from) && !entityNames.includes(relation.to)
+      );
+      this.fuse.setCollection([...this.mockEntities]);
+      return;
+    }
+
     const session = await this.getSession();
     try {
       const tx = session.beginTransaction();
@@ -379,7 +471,7 @@ export class Neo4jKnowledgeGraphManager {
         );
 
         await tx.commit();
-        
+
         // 更新Fuse.js集合
         const allEntities = await this.getAllEntities();
         this.fuse.setCollection(allEntities);
@@ -399,6 +491,19 @@ export class Neo4jKnowledgeGraphManager {
    */
   public async deleteObservations(deletions: ObservationDeletion[]): Promise<void> {
     if (deletions.length === 0) return;
+
+    if (this.mockMode) {
+      for (const deletion of deletions) {
+        const entity = this.mockEntities.find(e => e.name === deletion.entityName);
+        if (entity) {
+          entity.observations = entity.observations.filter(
+            obs => !deletion.contents.includes(obs)
+          );
+        }
+      }
+      this.fuse.setCollection([...this.mockEntities]);
+      return;
+    }
 
     const session = await this.getSession();
     try {
@@ -421,7 +526,7 @@ export class Neo4jKnowledgeGraphManager {
         }
 
         await tx.commit();
-        
+
         // 更新Fuse.js集合
         const allEntities = await this.getAllEntities();
         this.fuse.setCollection(allEntities);
@@ -441,6 +546,15 @@ export class Neo4jKnowledgeGraphManager {
    */
   public async deleteRelations(relations: Relation[]): Promise<void> {
     if (relations.length === 0) return;
+
+    if (this.mockMode) {
+      this.mockRelations = this.mockRelations.filter(
+        existingRel => !relations.some(
+          r => r.from === existingRel.from && r.to === existingRel.to && r.relationType === existingRel.relationType
+        )
+      );
+      return;
+    }
 
     const session = await this.getSession();
     try {
@@ -480,6 +594,20 @@ export class Neo4jKnowledgeGraphManager {
       return { entities: [], relations: [] };
     }
 
+    if (this.mockMode) {
+      this.fuse.setCollection([...this.mockEntities]);
+      const fuseResults = this.fuse.search(query);
+
+      const entities = fuseResults.map(result => result.item);
+      const entityNames = entities.map(e => e.name);
+
+      const relations = this.mockRelations.filter(
+        rel => entityNames.includes(rel.from) || entityNames.includes(rel.to)
+      );
+
+      return { entities, relations };
+    }
+
     const session = await this.getSession();
     try {
       // 使用Neo4j全文搜索
@@ -495,18 +623,18 @@ export class Neo4jKnowledgeGraphManager {
       // 获取所有实体用于Fuse.js搜索
       const allEntities = await this.getAllEntities();
       this.fuse.setCollection(allEntities);
-      
+
       // 使用Fuse.js进行模糊搜索
       const fuseResults = this.fuse.search(query);
-      
+
       // 合并搜索结果
       const uniqueEntities = new Map<string, Entity>();
-      
+
       // 添加Neo4j搜索结果
       for (const record of searchResult.records) {
         const node = record.get('node');
         const name = node.properties.name;
-        
+
         if (!uniqueEntities.has(name)) {
           const entity = allEntities.find(e => e.name === name);
           if (entity) {
@@ -514,21 +642,21 @@ export class Neo4jKnowledgeGraphManager {
           }
         }
       }
-      
+
       // 添加Fuse.js搜索结果
       for (const result of fuseResults) {
         if (!uniqueEntities.has(result.item.name)) {
           uniqueEntities.set(result.item.name, result.item);
         }
       }
-      
+
       const entities = Array.from(uniqueEntities.values());
       const entityNames = entities.map(entity => entity.name);
-      
+
       if (entityNames.length === 0) {
         return { entities: [], relations: [] };
       }
-      
+
       // 获取关系
       const relationsResult = await session.run(
         `
@@ -538,7 +666,7 @@ export class Neo4jKnowledgeGraphManager {
         `,
         { names: entityNames }
       );
-      
+
       const relations: Relation[] = relationsResult.records.map(record => {
         return {
           from: record.get('fromName'),
@@ -546,7 +674,7 @@ export class Neo4jKnowledgeGraphManager {
           relationType: record.get('relationType')
         };
       });
-      
+
       return {
         entities,
         relations
@@ -569,6 +697,17 @@ export class Neo4jKnowledgeGraphManager {
       return { entities: [], relations: [] };
     }
 
+    if (this.mockMode) {
+      const entities = this.mockEntities.filter(e => names.includes(e.name));
+      const entityNames = entities.map(e => e.name);
+
+      const relations = this.mockRelations.filter(
+        rel => entityNames.includes(rel.from) || entityNames.includes(rel.to)
+      );
+
+      return { entities, relations };
+    }
+
     const session = await this.getSession();
     try {
       // 获取实体及其观察
@@ -581,7 +720,7 @@ export class Neo4jKnowledgeGraphManager {
         `,
         { names }
       );
-      
+
       const entities: Entity[] = entitiesResult.records.map(record => {
         return {
           name: record.get('name'),
@@ -589,9 +728,9 @@ export class Neo4jKnowledgeGraphManager {
           observations: record.get('observations').filter(Boolean)
         };
       });
-      
+
       const entityNames = entities.map(entity => entity.name);
-      
+
       if (entityNames.length > 0) {
         // 获取关系
         const relationsResult = await session.run(
@@ -602,7 +741,7 @@ export class Neo4jKnowledgeGraphManager {
           `,
           { names: entityNames }
         );
-        
+
         const relations: Relation[] = relationsResult.records.map(record => {
           return {
             from: record.get('fromName'),
@@ -610,7 +749,7 @@ export class Neo4jKnowledgeGraphManager {
             relationType: record.get('relationType')
           };
         });
-        
+
         return {
           entities,
           relations
